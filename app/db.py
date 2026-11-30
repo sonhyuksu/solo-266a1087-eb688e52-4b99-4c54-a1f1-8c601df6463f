@@ -13,10 +13,12 @@ DEFAULT_DB_PATH = "sampler.db"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS rounds (
-    round_id      TEXT PRIMARY KEY,
-    batch_size    INTEGER NOT NULL,          -- initial per-rank batch size
-    total_samples INTEGER NOT NULL,
-    created_at    TEXT NOT NULL
+    round_id       TEXT PRIMARY KEY,
+    batch_size     INTEGER NOT NULL,          -- initial per-rank batch size
+    total_samples  INTEGER NOT NULL,
+    cache_capacity INTEGER,                   -- shared node cache quota in sample
+                                              -- count; NULL disables quota control
+    created_at     TEXT NOT NULL
 );
 
 -- Ordered, non-repeating sample ids. idx is the global position in the round.
@@ -54,6 +56,29 @@ CREATE TABLE IF NOT EXISTS confirmations (
     created_at TEXT NOT NULL,
     PRIMARY KEY (round_id, gen_seq, step, rank_json)
 );
+
+-- One row per claim id. A claim id binds to exactly one batch of one
+-- generation and reserves ``size`` sample slots of the node's shared cache
+-- quota (the actual number of samples returned; 0 for an empty trailing
+-- batch). Reservations are released explicitly by the loader; confirming a
+-- step or regrouping never releases them. Rows are kept after release so a
+-- released claim id can never reserve space again.
+CREATE TABLE IF NOT EXISTS claims (
+    round_id    TEXT NOT NULL,
+    claim_id    TEXT NOT NULL,
+    gen_seq     INTEGER NOT NULL,
+    step        INTEGER NOT NULL,
+    rank_json   TEXT NOT NULL,
+    size        INTEGER NOT NULL,            -- reserved sample slots (actual batch length)
+    status      TEXT NOT NULL,               -- 'active' | 'released'
+    created_at  TEXT NOT NULL,
+    released_at TEXT,
+    PRIMARY KEY (round_id, claim_id)
+);
+CREATE INDEX IF NOT EXISTS claims_active_idx
+    ON claims (round_id, status);
+CREATE INDEX IF NOT EXISTS claims_batch_idx
+    ON claims (round_id, gen_seq, step, rank_json);
 """
 
 
@@ -78,5 +103,9 @@ def init_db() -> None:
     conn = connect()
     try:
         conn.executescript(SCHEMA)
+        # Lightweight migration for database files created before cache quotas.
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(rounds)")}
+        if "cache_capacity" not in cols:
+            conn.execute("ALTER TABLE rounds ADD COLUMN cache_capacity INTEGER")
     finally:
         conn.close()
